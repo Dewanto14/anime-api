@@ -11,24 +11,44 @@ HTML_HEADERS = {
     "Accept-Language": "en-US,en;q=0.9",
 }
 
+_shared_client: httpx.AsyncClient | None = None
 
-async def fetch_text(url: str, headers: dict | None = None, timeout: float = 20.0) -> str:
+
+def get_client() -> httpx.AsyncClient:
+    global _shared_client
+    if _shared_client is None or _shared_client.is_closed:
+        _shared_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(15.0, connect=5.0),
+            follow_redirects=True,
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=20),
+        )
+    return _shared_client
+
+
+async def close_client() -> None:
+    global _shared_client
+    if _shared_client is not None and not _shared_client.is_closed:
+        await _shared_client.aclose()
+    _shared_client = None
+
+
+async def fetch_text(url: str, headers: dict | None = None, timeout: float = 15.0) -> str:
     h = dict(HTML_HEADERS)
     if headers:
         h.update(headers)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        res = await client.get(url, headers=h)
+    client = get_client()
+    res = await client.get(url, headers=h, timeout=timeout)
     if res.status_code != 200:
         raise RuntimeError(f"HTTP {res.status_code} fetching {url}")
     return res.text
 
 
-async def fetch_json(url: str, headers: dict | None = None, timeout: float = 20.0):
+async def fetch_json(url: str, headers: dict | None = None, timeout: float = 15.0):
     h = {"User-Agent": UA, "Accept": "application/json"}
     if headers:
         h.update(headers)
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        res = await client.get(url, headers=h)
+    client = get_client()
+    res = await client.get(url, headers=h, timeout=timeout)
     if res.status_code != 200:
         raise RuntimeError(f"HTTP {res.status_code} fetching {url}")
     return res.json()

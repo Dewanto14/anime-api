@@ -9,8 +9,9 @@ RANKING = [
     "kaa", "anibd", "animegg", "mkissa", "animeonsen",
 ]
 
-WATCH_TIMEOUT = 75.0
-EPISODES_TIMEOUT = 60.0
+WATCH_TIMEOUT = 15.0
+EPISODES_TIMEOUT = 12.0
+EPISODES_GRACE_SECONDS = 2.5
 WATCH_CACHE_TTL = 45.0
 
 _latency: dict = {}
@@ -72,16 +73,17 @@ async def _watch_one(mod, name, anilist_id, ep, audio, ctx):
             _watch_cache[key] = (time.time() + WATCH_CACHE_TTL, streams)
             return name, streams, dt, True
         return name, None, dt, False
-    except Exception as e:
+    except Exception:
         return name, None, round(time.time() - t0, 3), False
 
 
 async def race_watch(anilist_id: int, ep: int, audio: str = "sub",
-                     preferred: str | None = None) -> dict | None:
+                     preferred: str | None = None,
+                     ctx: dict | None = None) -> dict | None:
     mods = providers()
     if not mods:
         return None
-    ctx = await build_ctx(anilist_id)
+    ctx = ctx or await build_ctx(anilist_id)
     if preferred:
         pick = next((m for m in mods if m[0] == preferred), None)
         if pick is not None:
@@ -111,21 +113,8 @@ async def race_watch(anilist_id: int, ep: int, audio: str = "sub",
             if winner is not None:
                 break
     finally:
-
-        if pending:
-            try:
-                done2, pending2 = await asyncio.wait(pending, timeout=8.0)
-                for task in done2:
-                    try:
-                        name, streams, dt, ok = task.result()
-                        timings[name] = {"seconds": dt, "ok": ok}
-                        record_latency(name, dt, ok)
-                    except Exception:
-                        pass
-                pending = pending2
-            finally:
-                for task in pending:
-                    task.cancel()
+        for task in pending:
+            task.cancel()
     if winner is None:
         return None
     winner["timings"] = timings
@@ -154,15 +143,49 @@ async def merged_episodes(anilist_id: int) -> dict | None:
     if not mods:
         return None
     ctx = await build_ctx(anilist_id)
-    results = await asyncio.gather(
-        *[_episodes_one(mod, name, anilist_id, ctx) for name, mod in mods])
-    merged = {name: data for name, data in results if data}
+    pending = {
+        asyncio.ensure_future(_episodes_one(mod, name, anilist_id, ctx))
+        for name, mod in mods
+    }
+    merged: dict = {}
+    deadline: float | None = None
+    try:
+        while pending:
+            timeout = None if deadline is None else max(0.0, deadline - time.time())
+            if timeout == 0.0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            for task in done:
+                try:
+                    name, data = task.result()
+                    if data:
+                        merged[name] = data
+                        if deadline is None:
+                            deadline = time.time() + EPISODES_GRACE_SECONDS
+                except Exception:
+                    pass
+    finally:
+        for task in pending:
+            task.cancel()
     if not merged:
         return None
     return {"anilistId": anilist_id, "source": "native", "providers": merged}
 
 
-def merge_subtitles(streams: list) -> list:
+def _subtitle_sort_key(sub: dict) -> int:
+    lang = f"{sub.get('lang', '')} {sub.get('label', '')}".lower()
+    if "indonesian" in lang or lang.strip().startswith("id ") or lang.strip() == "id":
+        return 0
+    if "english" in lang or lang.strip().startswith("en ") or lang.strip() == "en":
+        return 1
+    return 2
+
+
+def merge_subtitles(streams: list, extra_subs: list | None = None) -> list:
     seen, out = set(), []
     for s in streams or []:
         for sub in s.get("subtitles") or []:
@@ -170,6 +193,12 @@ def merge_subtitles(streams: list) -> list:
             if url and url not in seen:
                 seen.add(url)
                 out.append(sub)
+    for sub in extra_subs or []:
+        url = sub.get("url")
+        if url and url not in seen:
+            seen.add(url)
+            out.append(sub)
+    out.sort(key=_subtitle_sort_key)
     return out
 
 

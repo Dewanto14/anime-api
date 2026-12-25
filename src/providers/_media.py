@@ -1,8 +1,8 @@
-import httpx
+import asyncio
 
 from src.extractor import anilist_query
 from src.providers import _cache
-from src.providers._http import UA
+from src.providers._http import UA, get_client
 
 ARM = "https://arm.haglund.dev/api/v2/ids"
 ANIZIP = "https://api.ani.zip/mappings"
@@ -20,11 +20,12 @@ _STATUS = {"RELEASING": "RELEASING", "FINISHED": "FINISHED",
 
 async def _fetch_arm(anilist_id: int):
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            res = await client.get(
-                f"{ARM}?source=anilist&id={anilist_id}",
-                headers={"User-Agent": UA, "Accept": "application/json"},
-            )
+        client = get_client()
+        res = await client.get(
+            f"{ARM}?source=anilist&id={anilist_id}",
+            headers={"User-Agent": UA, "Accept": "application/json"},
+            timeout=10.0,
+        )
         if res.status_code != 200:
             return None
         return res.json()
@@ -32,25 +33,12 @@ async def _fetch_arm(anilist_id: int):
         return None
 
 
-async def get_media(anilist_id: int) -> dict:
-    key = f"np-media:{anilist_id}"
-    hit = _cache.cached(key, _cache.MAPPING_TTL)
-    if hit is not None:
-        return hit
-    arm, data = None, None
-    try:
-        import asyncio
-        arm, data = await asyncio.gather(
-            _fetch_arm(anilist_id),
-            anilist_query(MEDIA_QUERY, {"id": int(anilist_id)}),
-        )
-    except Exception as e:
-        raise RuntimeError(f"No data found for AniList ID {anilist_id}: {e}")
+def _build_media_dict(anilist_id: int, arm, data) -> dict:
     al = (data or {}).get("Media")
     if not al:
         raise RuntimeError(f"No data found for AniList ID {anilist_id}")
     arm = arm or {}
-    media = {
+    return {
         "id": int(anilist_id),
         "idMal": arm.get("myanimelist") or al.get("idMal"),
         "title": {
@@ -67,17 +55,33 @@ async def get_media(anilist_id: int) -> dict:
         "synonyms": al.get("synonyms") or [],
         "arm": arm,
     }
+
+
+async def get_media(anilist_id: int) -> dict:
+    key = f"np-media:{anilist_id}"
+    hit = _cache.cached(key, _cache.MAPPING_TTL)
+    if hit is not None:
+        return hit
+    try:
+        arm, data = await asyncio.gather(
+            _fetch_arm(anilist_id),
+            anilist_query(MEDIA_QUERY, {"id": int(anilist_id)}),
+        )
+    except Exception as e:
+        raise RuntimeError(f"No data found for AniList ID {anilist_id}: {e}")
+    media = _build_media_dict(anilist_id, arm, data)
     _cache.set(key, media, _cache.MAPPING_TTL)
     return media
 
 
 async def get_anizip(anilist_id: int):
     try:
-        async with httpx.AsyncClient(timeout=12.0) as client:
-            res = await client.get(
-                f"{ANIZIP}?anilist_id={anilist_id}",
-                headers={"User-Agent": UA, "Accept": "application/json"},
-            )
+        client = get_client()
+        res = await client.get(
+            f"{ANIZIP}?anilist_id={anilist_id}",
+            headers={"User-Agent": UA, "Accept": "application/json"},
+            timeout=10.0,
+        )
         if res.status_code != 200:
             return None
         return res.json()
@@ -86,9 +90,25 @@ async def get_anizip(anilist_id: int):
 
 
 async def build_ctx(anilist_id: int, media: dict | None = None) -> dict:
-    media = media or await get_media(anilist_id)
-    try:
+    if media is not None:
         anizip = await get_anizip(anilist_id)
-    except Exception:
-        anizip = None
+        return {"media": media, "anizip": anizip}
+
+    key = f"np-media:{anilist_id}"
+    hit = _cache.cached(key, _cache.MAPPING_TTL)
+    if hit is not None:
+        anizip = await get_anizip(anilist_id)
+        return {"media": hit, "anizip": anizip}
+
+    try:
+        arm, data, anizip = await asyncio.gather(
+            _fetch_arm(anilist_id),
+            anilist_query(MEDIA_QUERY, {"id": int(anilist_id)}),
+            get_anizip(anilist_id),
+        )
+    except Exception as e:
+        raise RuntimeError(f"No data found for AniList ID {anilist_id}: {e}")
+
+    media = _build_media_dict(anilist_id, arm, data)
+    _cache.set(key, media, _cache.MAPPING_TTL)
     return {"media": media, "anizip": anizip}

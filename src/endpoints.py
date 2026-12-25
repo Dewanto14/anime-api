@@ -1,13 +1,14 @@
 from fastapi import APIRouter, Query, HTTPException
 from typing import Optional
-import httpx
+import asyncio
 import base64
 
 from src.queries import MEDIA_LIST_FIELDS, MEDIA_FULL_FIELDS
 from src.parser import proxy_deep_images, inject_source_slugs, encode_pipe_request, decode_pipe_response
-from src.extractor import anilist_query, fetch_raw_episodes
-from src.config import iter_miruro_pipe_targets
+from src.extractor import anilist_query, fetch_raw_episodes, fetch_pipe_parallel
 from src.providers import _race as provider_race
+from src.providers._media import build_ctx
+from src.providers._subtitles import fetch_wyzie_subtitles
 
 router = APIRouter()
 
@@ -499,20 +500,8 @@ async def get_sources(
         "version": "0.1.0",
     }
     encoded_req = encode_pipe_request(payload)
-
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        last_status = None
-        for pipe_target, headers in iter_miruro_pipe_targets(encoded_req):
-            print(f"\n[KUHI API] extracting stream sources pipe targeting:", pipe_target)
-            try:
-                res = await client.get(pipe_target, headers=headers)
-                last_status = res.status_code
-                if res.status_code == 200:
-                    return proxy_deep_images(decode_pipe_response(res.text.strip()))
-            except Exception as e:
-                print(f"[KUHI API] Failed to connect to {pipe_target}: {e}")
-
-        raise HTTPException(status_code=last_status or 502, detail="fetching pipe failed real bad")
+    raw_text = await fetch_pipe_parallel(encoded_req, timeout=5.0)
+    return proxy_deep_images(decode_pipe_response(raw_text))
 
 
 @router.get("/extract/{query}")
@@ -572,17 +561,27 @@ async def extract_simple(
             episode = 1
 
     try:
-        raced = await provider_race.race_watch(anilist_id, episode, audio, preferred=wanted)
-        if raced:
+        ctx = await build_ctx(anilist_id)
+        race_res, wyzie_res = await asyncio.gather(
+            provider_race.race_watch(anilist_id, episode, audio, preferred=wanted, ctx=ctx),
+            fetch_wyzie_subtitles(ctx, episode),
+            return_exceptions=True,
+        )
+        wyzie_subs = wyzie_res if isinstance(wyzie_res, list) else []
+        if isinstance(race_res, Exception):
+            raise race_res
+        if race_res:
+            subtitles = provider_race.merge_subtitles(race_res["streams"], wyzie_subs)
             result = {
                 "anilistId": anilist_id,
                 "episode": episode,
                 "type": audio,
-                "provider": raced["provider"],
-                "defaultProvider": raced.get("defaultProvider"),
-                "requestedProvider": raced.get("requestedProvider"),
-                "streams": raced["streams"],
-                "subtitles": provider_race.merge_subtitles(raced["streams"]),
+                "provider": race_res["provider"],
+                "defaultProvider": race_res.get("defaultProvider"),
+                "requestedProvider": race_res.get("requestedProvider"),
+                "streams": race_res["streams"],
+                "subtitles": subtitles,
+                "subtitleCount": len(subtitles),
             }
             return proxy_deep_images(result)
     except Exception as e:
@@ -654,22 +653,20 @@ async def extract_simple(
                 "version": "0.1.0",
             }
             encoded_req = encode_pipe_request(payload)
-
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                for pipe_target, headers in iter_miruro_pipe_targets(encoded_req):
-                    print(f"\n[KUHI API] trying provider {try_provider}: {pipe_target}")
-                    try:
-                        res = await client.get(pipe_target, headers=headers)
-
-                        if res.status_code == 200:
-                            result = decode_pipe_response(res.text.strip())
-                            print(f"[KUHI API] success with provider {try_provider}")
-                            return proxy_deep_images(result)
-
-                        last_error = f"{try_provider} failed: {res.status_code}"
-                        print(f"[KUHI API] {last_error}")
-                    except Exception as e:
-                        print(f"[KUHI API] Failed to connect to {pipe_target}: {e}")
+            raw_text = await fetch_pipe_parallel(encoded_req, timeout=5.0)
+            result = decode_pipe_response(raw_text)
+            if isinstance(result, dict):
+                streams = result.get("streams") or []
+                subtitles = provider_race.merge_subtitles(streams, result.get("subtitles") or [])
+                result.setdefault("anilistId", anilist_id)
+                result.setdefault("episode", episode)
+                result.setdefault("type", audio)
+                result.setdefault("provider", try_provider)
+                result["streams"] = streams
+                result["subtitles"] = subtitles
+                result["subtitleCount"] = len(subtitles)
+            print(f"[KUHI API] success with provider {try_provider}")
+            return proxy_deep_images(result)
         except Exception as e:
             last_error = f"{try_provider} error: {str(e)}"
             print(f"[KUHI API] {last_error}")

@@ -1,13 +1,22 @@
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from src.endpoints import router
 from src.config import HEADERS
-import httpx
+from src.providers._http import get_client, close_client
 import os
 
-app = FastAPI(title="Kuhi API", version="2.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    get_client()
+    yield
+    await close_client()
+
+
+app = FastAPI(title="Kuhi API", version="2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -41,25 +50,25 @@ async def proxy_m3u8(url: str, referer: str):
     if not url:
         return Response(content='{"detail":"bad proxy url"}', status_code=400,
                         media_type="application/json")
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        h = HEADERS.copy()
-        h["Referer"] = referer
-        resp = await client.get(url, headers=h)
+    client = get_client()
+    h = HEADERS.copy()
+    h["Referer"] = referer
+    resp = await client.get(url, headers=h, timeout=10.0)
 
-        content = resp.text
-        lines = []
-        from urllib.parse import quote, urljoin
-        for line in content.split('\n'):
-            stripped = line.strip()
-            if stripped and not stripped.startswith('#'):
-                absolute_url = urljoin(url, stripped)
-                if '.m3u8' in stripped:
-                    line = f"/proxy_m3u8?url={quote(absolute_url, safe='')}&referer={quote(referer, safe='')}"
-                else:
-                    line = f"/proxy_segment?url={quote(absolute_url, safe='')}&referer={quote(referer, safe='')}"
-            lines.append(line)
+    content = resp.text
+    lines = []
+    from urllib.parse import quote, urljoin
+    for line in content.split('\n'):
+        stripped = line.strip()
+        if stripped and not stripped.startswith('#'):
+            absolute_url = urljoin(url, stripped)
+            if '.m3u8' in stripped:
+                line = f"/proxy_m3u8?url={quote(absolute_url, safe='')}&referer={quote(referer, safe='')}"
+            else:
+                line = f"/proxy_segment?url={quote(absolute_url, safe='')}&referer={quote(referer, safe='')}"
+        lines.append(line)
 
-        return Response(content='\n'.join(lines), media_type="application/vnd.apple.mpegurl")
+    return Response(content='\n'.join(lines), media_type="application/vnd.apple.mpegurl")
 
 
 @app.get("/proxy_segment")
@@ -68,11 +77,11 @@ async def proxy_segment(url: str, referer: str):
     if not url:
         return Response(content='{"detail":"bad proxy url"}', status_code=400,
                         media_type="application/json")
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        h = HEADERS.copy()
-        h["Referer"] = referer
-        resp = await client.get(url, headers=h)
-        return Response(content=resp.content, media_type="video/mp2t")
+    client = get_client()
+    h = HEADERS.copy()
+    h["Referer"] = referer
+    resp = await client.get(url, headers=h, timeout=30.0)
+    return Response(content=resp.content, media_type="video/mp2t")
 
 
 @app.get("/", response_class=HTMLResponse)
